@@ -13,7 +13,7 @@ import re
 import time
 from dataclasses import dataclass
 from urllib.parse import urlparse
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .optional_dependencies import optional_dependencies
 
@@ -29,8 +29,24 @@ from .gloss_downloader import GlossDownloader
 @dataclass
 class BrowserSessionState:
     user_agent: str
-    cookie_header: str
+    cookies: List[Dict[str, Any]]
     cached_at: float
+
+
+@dataclass(frozen=True)
+class BrowserCandidateResponse:
+    """A download the browser observed, plus what the browser actually sent.
+
+    ``cookie_header`` is the Cookie header of the candidate request as the
+    browser issued it. ``None`` means it could not be captured, so the caller
+    falls back to RFC 6265 matching; an empty string means the browser sent no
+    cookie at all and must be replayed as such.
+    """
+
+    url: str
+    headers: Dict[str, str]
+    file_ext: str
+    cookie_header: Optional[str] = None
 
 
 class BrowserGlossDownloader(GlossDownloader):
@@ -246,13 +262,15 @@ class BrowserGlossDownloader(GlossDownloader):
         url: str,
         referer: Optional[str],
         state: BrowserSessionState,
+        recorded_cookie_header: Optional[str] = None,
     ) -> Tuple[bytes, Dict[str, str], Dict[str, Any]]:
         request_headers = {
             "User-Agent": state.user_agent,
             "Accept": "application/pdf,application/octet-stream,*/*;q=0.8",
         }
-        if state.cookie_header:
-            request_headers["Cookie"] = state.cookie_header
+        cookie_header = self._cookie_header_for_candidate(state.cookies, url, recorded_cookie_header)
+        if cookie_header:
+            request_headers["Cookie"] = cookie_header
         if referer:
             request_headers["Referer"] = referer
 
@@ -267,13 +285,107 @@ class BrowserGlossDownloader(GlossDownloader):
                 response_headers = {str(k): str(v) for k, v in (response.headers or {}).items()}
         return body, response_headers, {"candidate_url": url, "session_reused": True}
 
+    def _cookie_header_for_candidate(
+        self,
+        cookies: List[Dict[str, Any]],
+        url: str,
+        recorded_cookie_header: Optional[str],
+    ) -> str:
+        """Return the Cookie header to send when refetching `url`.
+
+        The browser already decided which cookies belong on the candidate
+        request, including its cross-origin credential policy, so the header it
+        actually sent wins whenever it was captured. Matching the context
+        cookies ourselves is only the fallback (cached sessions, engines that
+        do not expose request headers): rebuilding the header from the wider
+        context is exactly where the sibling-subdomain leak of issue #121 hid.
+        """
+        if recorded_cookie_header is not None:
+            return recorded_cookie_header
+        return self._cookie_header_for_url(cookies, url)
+
+    @staticmethod
+    def _cookie_path_matches(request_path: str, cookie_path: str) -> bool:
+        """RFC 6265 section 5.1.4 path-match.
+
+        A bare prefix match is not enough: a cookie scoped to ``/download``
+        must not ride along to ``/download-private/file.pdf``.
+        """
+        if request_path == cookie_path:
+            return True
+        if not request_path.startswith(cookie_path):
+            return False
+        if cookie_path.endswith("/"):
+            return True
+        return request_path[len(cookie_path)] == "/"
+
+    def _cookie_header_for_url(self, cookies: List[Dict[str, Any]], url: str) -> str:
+        """Build a Cookie header scoped to `url`'s origin (fallback path).
+
+        Browser bootstrap collects cookies from the whole browser context, but
+        the selected candidate response may come from a different origin than
+        the page that produced it. Forwarding every collected cookie to that
+        candidate would disclose the source host's session state to it
+        (issue #121), so this applies RFC 6265-style domain/path/secure
+        matching to select only cookies that belong to the target URL.
+        """
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return ""
+        path = parsed.path or "/"
+        secure = parsed.scheme.lower() == "https"
+        matched: List[str] = []
+        for cookie in cookies or []:
+            name = cookie.get("name")
+            if not name:
+                continue
+            raw_domain = str(cookie.get("domain") or "")
+            domain = raw_domain.lower().lstrip(".")
+            if not domain:
+                continue
+            if raw_domain.startswith("."):
+                # Domain cookie: matches the domain and its subdomains.
+                if host != domain and not host.endswith("." + domain):
+                    continue
+            elif host != domain:
+                # Host-only cookie: exact host match only.
+                continue
+            cookie_path = str(cookie.get("path") or "/") or "/"
+            if not self._cookie_path_matches(path, cookie_path):
+                continue
+            if cookie.get("secure") and not secure:
+                continue
+            matched.append(f"{name}={cookie.get('value', '')}")
+        return "; ".join(matched)
+
+    @staticmethod
+    async def _cookie_header_sent_by(request: Any) -> Optional[str]:
+        """Return the Cookie header the browser really sent with `request`.
+
+        Playwright keeps context cookies out of ``request.headers`` and exposes
+        them only through ``all_headers()`` (lower-cased names). ``None`` means
+        "not captured" so the caller can fall back to matching; an empty string
+        means the browser sent no cookie and that verdict must stand.
+        """
+        try:
+            headers = await request.all_headers()
+        except Exception:
+            return None
+        if not headers:
+            return None
+        for name, value in headers.items():
+            if str(name).lower() == "cookie":
+                return str(value)
+        return ""
+
     async def _bootstrap_browser_session_state(
         self,
         *,
         url: str,
         referer: Optional[str],
         route_options: Dict[str, Any],
-    ) -> tuple[BrowserSessionState, list[tuple[str, Dict[str, str], str]]]:
+    ) -> tuple[BrowserSessionState, list[BrowserCandidateResponse]]:
         timeout_ms = int(self._route_setting(route_options, "browser_timeout_ms", self.browser_timeout_ms))
         post_load_wait_ms = int(
             self._route_setting(route_options, "browser_post_load_wait_ms", self.browser_post_load_wait_ms)
@@ -289,7 +401,7 @@ class BrowserGlossDownloader(GlossDownloader):
                 "(pip install 'glossapi[browser]'; then playwright install chromium)"
             ) from exc
 
-        accepted_responses: list[tuple[str, Dict[str, str], str]] = []
+        recorded_candidates: list[tuple[Any, Dict[str, str], str]] = []
         bootstrap_url = self._choose_browser_bootstrap_url(url)
 
         async with self.browser_bootstrap_semaphore:
@@ -326,7 +438,7 @@ class BrowserGlossDownloader(GlossDownloader):
                         response_headers = {str(k): str(v) for k, v in (response.headers or {}).items()}
                         file_ext = self.infer_file_extension(response.url, response_headers, b"")
                         if file_ext and file_ext != "html" and self.is_supported_format(file_ext):
-                            accepted_responses.append((response.url, response_headers, file_ext))
+                            recorded_candidates.append((response, response_headers, file_ext))
                     except Exception:
                         return
 
@@ -346,21 +458,28 @@ class BrowserGlossDownloader(GlossDownloader):
                         main_headers = {str(k): str(v) for k, v in (main_response.headers or {}).items()}
                         main_ext = self.infer_file_extension(main_response.url, main_headers, b"")
                         if main_ext and main_ext != "html" and self.is_supported_format(main_ext):
-                            accepted_responses.insert(0, (main_response.url, main_headers, main_ext))
-                    if not accepted_responses and post_load_wait_ms > 0:
+                            recorded_candidates.insert(0, (main_response, main_headers, main_ext))
+                    if not recorded_candidates and post_load_wait_ms > 0:
                         await page.wait_for_timeout(post_load_wait_ms)
+
+                    accepted_responses = [
+                        BrowserCandidateResponse(
+                            url=str(candidate_response.url),
+                            headers=candidate_headers,
+                            file_ext=candidate_ext,
+                            cookie_header=await self._cookie_header_sent_by(candidate_response.request),
+                        )
+                        for candidate_response, candidate_headers, candidate_ext in recorded_candidates
+                    ]
 
                     browser_user_agent = await page.evaluate("() => navigator.userAgent")
                     browser_cookies = await context.cookies()
                 finally:
                     await browser.close()
 
-        cookie_header = "; ".join(
-            f"{cookie['name']}={cookie['value']}" for cookie in browser_cookies if cookie.get("name")
-        )
         return BrowserSessionState(
             user_agent=browser_user_agent,
-            cookie_header=cookie_header,
+            cookies=[dict(cookie) for cookie in browser_cookies if cookie.get("name")],
             cached_at=time.time(),
         ), accepted_responses
 
@@ -396,11 +515,13 @@ class BrowserGlossDownloader(GlossDownloader):
                 route_options=options,
             )
             self._browser_session_cache[domain_key] = state
-            candidate_url = accepted_responses[0][0] if accepted_responses else url
+            candidate = accepted_responses[0] if accepted_responses else None
+            candidate_url = candidate.url if candidate is not None else url
             body, response_headers, meta = await self._fetch_with_browser_session_state(
                 url=candidate_url,
                 referer=referer,
                 state=state,
+                recorded_cookie_header=candidate.cookie_header if candidate is not None else None,
             )
             meta.update({
                 "candidate_url": candidate_url,
