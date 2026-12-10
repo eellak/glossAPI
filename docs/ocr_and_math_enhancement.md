@@ -47,6 +47,12 @@ Outputs:
 - `markdown/<stem>.md` — enriched Markdown overwrites the plain MD
 - `json/<stem>.latex_map.jsonl` — LaTeX strings + acceptance/metrics per item
 
+## Ordering with `Corpus.clean()` and Phase A Reflow
+
+`formula_enrich_from_json()` (and `Corpus.ocr(mode="math_only")`) reads `json/<stem>.docling.json(.zst)` (not HTML comments in `markdown/<stem>.md`) and overwrites `markdown/<stem>.md` via `doc.save_as_markdown()`. Because `Corpus.clean()` reads `markdown/*.md` and writes `clean_markdown/*.md`, run math enrichment **before** `Corpus.clean()` (or re-run `Corpus.clean()` afterward) so `clean_markdown/` reflects the enriched LaTeX.
+
+For any downstream or future workflow that matches HTML-comment placeholders (such as `<!-- formula -->` or `<!-- equation:NNN -->`) in Markdown: `Corpus.clean()` Phase A (`PhaseAMode::ParserSurgicalVerified`) preserves HTML comment bytes byte-exact and keeps block comments (`HtmlBlock`) intact, but paragraph soft-break reflow can shift the line number of an inline comment inside a wrapped paragraph. Placeholder-based replacement must therefore either run before `Corpus.clean()` or anchor on stable comment text / IDs rather than `(line, column)` offsets.
+
 ## Early‑stop & Post‑Processing Guards (Formula)
 
 To keep LaTeX well‑formed and fast:

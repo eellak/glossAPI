@@ -96,6 +96,17 @@ pub struct CleanStats {
 /// is clearly the better choice"). The checked wrapper guarantees
 /// input-verbatim fallback whenever the cmark-gfm / dual-parser
 /// oracle disagrees, so the default-flip cannot regress preview.
+///
+/// HTML-comment / math-placeholder contract:
+/// `ParserSurgicalVerified` preserves HTML comment bytes byte-exact
+/// and keeps `HtmlBlock` comments on their own lines, but paragraph
+/// soft-break reflow can shift the line number of an inline comment
+/// (e.g. `<!-- formula -->`, `<!-- equation:NNN -->`) inside a
+/// wrapped paragraph. Current `formula_enrich_from_json` enriches
+/// `DoclingDocument` JSON directly and re-exports `markdown/<stem>.md`
+/// (unaffected); any future placeholder-based replacement must run
+/// BEFORE `Corpus.clean()` or anchor on stable comment text / IDs
+/// rather than `(line, column)` positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhaseAMode {
     /// Legacy line-based normalization via `md_module::normalize_md_syntax`.
