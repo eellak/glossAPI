@@ -1030,6 +1030,44 @@ mod tests {
     }
 
     #[test]
+    fn checked_preserves_inline_and_block_math_comment_bytes_across_reflow() {
+        // Inline math-equation HTML comments inside a multi-line soft-wrapped
+        // paragraph may shift line numbers when Phase A reflows the paragraph,
+        // but their byte content must be preserved verbatim (alongside any
+        // block-level HtmlBlock comments).
+        let input = concat!(
+            "First line of a wrapped paragraph\n",
+            "second line with inline <!-- formula --> marker\n",
+            "third line with <!-- equation:001 --> and\n",
+            "fourth line with <!-- formula:abc123 --> end.\n\n",
+            "<!-- equation:002 -->\n\n",
+            "Trailing paragraph.\n",
+        );
+        let r = format_surgical_checked(input);
+        assert!(r.changed, "paragraph should reflow");
+        assert!(r.fallback_reason.is_none(), "{:?}", r.fallback_reason);
+        assert_eq!(r.preview_identical, Some(true));
+        for marker in [
+            "<!-- formula -->",
+            "<!-- equation:001 -->",
+            "<!-- formula:abc123 -->",
+            "<!-- equation:002 -->",
+        ] {
+            assert!(
+                r.output.contains(marker),
+                "missing comment marker {marker:?} in output={:?}",
+                r.output
+            );
+        }
+        // Confirm the enclosing paragraph actually reflowed onto a single line,
+        // shifting the inline comments' line numbers from lines 2-4 to line 1.
+        let first_line = r.output.lines().next().unwrap_or("");
+        assert!(first_line.contains("<!-- formula -->"));
+        assert!(first_line.contains("<!-- equation:001 -->"));
+        assert!(first_line.contains("<!-- formula:abc123 -->"));
+    }
+
+    #[test]
     #[ignore = "current Pilot B only rewrites top-level paragraphs; recursive container rewrites are future work"]
     fn red_until_surgical_reflows_softbreaks_inside_blockquote() {
         let input = "> quoted line one\n> quoted line two\n\nAfter.\n";
