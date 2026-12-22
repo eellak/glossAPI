@@ -1,2 +1,2 @@
-pypdf>=6.0.0
+pypdf>=7.2.0
 fonttools>=4.0.0
