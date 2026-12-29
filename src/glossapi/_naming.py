@@ -28,14 +28,10 @@ def canonical_stem(value: Union[str, Path]) -> str:
 
     name = Path(value).name
     working = name
-    stripped = True
-    while stripped and working:
-        stripped = False
-        for suffix in _KNOWN_SUFFIXES:
-            if working.endswith(suffix):
-                working = working[: -len(suffix)]
-                stripped = True
-                break
+    for suffix in _KNOWN_SUFFIXES:
+        if working.endswith(suffix):
+            working = working[: -len(suffix)]
+            break
     working = _PAGE_CHUNK_SUFFIX_RE.sub("", working)
     if working:
         return working
